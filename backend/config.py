@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import socket
+import threading
+import time
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -68,4 +70,26 @@ def get_lan_ips() -> list[str]:
     except OSError:
         pass
 
+    return ips
+
+
+_LAN_IPS_CACHE: tuple[float, list[str]] | None = None
+_LAN_IPS_TTL_SECONDS = 300.0
+_LAN_IPS_LOCK = threading.Lock()
+
+
+def get_lan_ips_cached() -> list[str]:
+    """TTL-cached wrapper around :func:`get_lan_ips`.
+
+    ``getaddrinfo`` performs DNS work on every call; bootstrap hits this on
+    every page load. The LAN IP rarely changes, so cache it for 5 minutes.
+    """
+    global _LAN_IPS_CACHE
+    now = time.monotonic()
+    with _LAN_IPS_LOCK:
+        if _LAN_IPS_CACHE is not None and now - _LAN_IPS_CACHE[0] < _LAN_IPS_TTL_SECONDS:
+            return list(_LAN_IPS_CACHE[1])
+    ips = get_lan_ips()
+    with _LAN_IPS_LOCK:
+        _LAN_IPS_CACHE = (now, list(ips))
     return ips

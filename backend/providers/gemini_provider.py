@@ -49,6 +49,29 @@ _EXCLUDED_SUBSTRINGS = (
 )
 
 
+_CLIENT_CACHE: dict[str, "genai.Client"] = {}
+_CLIENT_CACHE_LOCK = threading.Lock()
+
+
+def _get_cached_client(api_key: str) -> "genai.Client":
+    """Return a per-API-key cached genai.Client.
+
+    Constructing genai.Client on every call rebuilds its underlying HTTP
+    transport (TLS context + connection pool), which adds significant latency
+    to repeated requests. Clients are thread-safe, so we can share them.
+    """
+    key = api_key.strip()
+    with _CLIENT_CACHE_LOCK:
+        client = _CLIENT_CACHE.get(key)
+        if client is None:
+            client = genai.Client(api_key=key)
+            # Bound cache size defensively (keys are few, but be safe).
+            if len(_CLIENT_CACHE) > 64:
+                _CLIENT_CACHE.clear()
+            _CLIENT_CACHE[key] = client
+        return client
+
+
 def _classify_gemini_error(exc: Exception) -> ProviderError:
     msg = str(exc)
     lower = msg.lower()
@@ -132,7 +155,9 @@ async def test_and_discover(api_key: str) -> tuple[bool, str, list[ModelInfo]]:
         return False, "Gemini API key is required.", []
 
     def _run() -> list[ModelInfo]:
-        client = genai.Client(api_key=api_key.strip())
+        # Reuse a cached client per API key: constructing genai.Client each
+        # call rebuilds its underlying HTTP transport (TLS context + pool).
+        client = _get_cached_client(api_key.strip())
         models = list(client.models.list())
         return _merge_discovered_models(models)
 
@@ -242,7 +267,7 @@ async def stream_chat(
     def _worker() -> None:
         emitted_any = False
         try:
-            client = genai.Client(api_key=api_key.strip())
+            client = _get_cached_client(api_key)
             steps = _build_interaction_steps(messages)
 
             try:
@@ -331,7 +356,7 @@ async def transcribe_audio(
     b64 = base64.b64encode(audio_bytes).decode("ascii")
 
     def _run() -> str:
-        client = genai.Client(api_key=api_key.strip())
+        client = _get_cached_client(api_key)
         interaction = client.interactions.create(
             model="gemini-3.5-flash-lite",
             store=False,
