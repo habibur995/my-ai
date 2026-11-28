@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from backend.config import DEFAULT_PORT, FRONTEND_DIR, get_lan_ips
+from backend.config import DEFAULT_PORT, FRONTEND_DIR, get_lan_ips_cached
 from backend.db import Database, db as default_db
 from backend.memory import build_system_instruction, extract_memories_fast
 from backend.providers import gemini_provider, openai_compat
@@ -150,7 +150,7 @@ def create_app(
             "rate_health": tracker.get_health_summary(),
             "network": {
                 "port": DEFAULT_PORT,
-                "lan_ips": get_lan_ips(),
+                "lan_ips": get_lan_ips_cached(),
             },
         }
 
@@ -330,57 +330,75 @@ def create_app(
 
     @app.post("/api/chat/stream", dependencies=[Depends(require_pin)])
     async def chat_stream(body: ChatStreamBody) -> StreamingResponse:
+        # NOTE: every SQLite call below is synchronous (file I/O + AES key
+        # decryption). Run the whole preparation phase in a worker thread so a
+        # chat turn never blocks the event loop (which would stall all active
+        # SSE streams and voice WebSockets on a single-user free host).
         conv_id = body.conversation_id.strip()
-        conv = db.get_conversation(conv_id) if conv_id else None
-        if not conv:
-            initial_title = (body.prompt or "Image / File Chat").strip().replace("\n", " ")[:48] or "New Chat"
-            conv = db.create_conversation(title=initial_title)
-            conv_id = conv["id"]
 
-        if body.regenerate:
-            db.delete_last_assistant_message(conv_id)
-            history = db.list_messages(conv_id)
-            if not history or history[-1]["role"] != "user":
-                raise HTTPException(status_code=400, detail="No user message to regenerate from")
-        else:
-            if not body.prompt.strip() and not body.attachments:
-                raise HTTPException(status_code=400, detail="Prompt or attachment is required")
-            existing_msgs = db.list_messages(conv_id)
-            if not existing_msgs and conv["title"] == "New Chat":
-                new_title = (body.prompt or (body.attachments[0].get("name", "Chat") if body.attachments else "Chat")).strip().replace("\n", " ")[:48]
-                conv = db.update_conversation(conv_id, title=new_title) or conv
+        def prepare():
+            nonlocal conv_id
+            conv_id = body.conversation_id.strip()
+            conv = db.get_conversation(conv_id) if conv_id else None
+            if not conv:
+                initial_title = (body.prompt or "Image / File Chat").strip().replace("\n", " ")[:48] or "New Chat"
+                conv = db.create_conversation(title=initial_title)
+                conv_id = conv["id"]
 
-            user_msg = db.add_message(
-                conv_id,
-                "user",
-                body.prompt,
-                attachments=body.attachments,
+            if body.regenerate:
+                db.delete_last_assistant_message(conv_id)
+                history = db.list_messages(conv_id)
+                if not history or history[-1]["role"] != "user":
+                    raise HTTPException(status_code=400, detail="No user message to regenerate from")
+            else:
+                if not body.prompt.strip() and not body.attachments:
+                    raise HTTPException(status_code=400, detail="Prompt or attachment is required")
+                existing_msgs = db.list_messages(conv_id)
+                if not existing_msgs and conv["title"] == "New Chat":
+                    new_title = (body.prompt or (body.attachments[0].get("name", "Chat") if body.attachments else "Chat")).strip().replace("\n", " ")[:48]
+                    conv = db.update_conversation(conv_id, title=new_title) or conv
+
+                user_msg = db.add_message(
+                    conv_id,
+                    "user",
+                    body.prompt,
+                    attachments=body.attachments,
+                )
+                history = existing_msgs + [
+                    {
+                        **user_msg,
+                        "attachments": body.attachments,  # Keep full attachments for current turn
+                    }
+                ]
+
+            settings = db.get_settings_raw()
+            auto_fallback = settings.get("auto_fallback", "true").lower() == "true"
+            memory_enabled = settings.get("memory_enabled", "true").lower() == "true"
+
+            saved_memories: list[dict[str, Any]] = []
+            if memory_enabled and not body.regenerate and body.prompt.strip():
+                for mem_text, mem_cat in extract_memories_fast(body.prompt):
+                    try:
+                        saved_memories.append(db.add_memory(mem_text, category=mem_cat))
+                    except ValueError:
+                        pass
+
+            system_prompt = build_system_instruction(
+                settings.get("system_prompt", ""),
+                db.list_memories(),
+                memory_enabled=memory_enabled,
             )
-            history = existing_msgs + [
-                {
-                    **user_msg,
-                    "attachments": body.attachments,  # Keep full attachments for current turn
-                }
-            ]
+            connected_items = db.get_connected_models()
+            return conv, history, auto_fallback, saved_memories, system_prompt, connected_items
 
-        settings = db.get_settings_raw()
-        auto_fallback = settings.get("auto_fallback", "true").lower() == "true"
-        memory_enabled = settings.get("memory_enabled", "true").lower() == "true"
-
-        saved_memories: list[dict[str, Any]] = []
-        if memory_enabled and not body.regenerate and body.prompt.strip():
-            for mem_text, mem_cat in extract_memories_fast(body.prompt):
-                try:
-                    saved_memories.append(db.add_memory(mem_text, category=mem_cat))
-                except ValueError:
-                    pass
-
-        system_prompt = build_system_instruction(
-            settings.get("system_prompt", ""),
-            db.list_memories(),
-            memory_enabled=memory_enabled,
-        )
-        connected_items = db.get_connected_models()
+        (
+            conv,
+            history,
+            auto_fallback,
+            saved_memories,
+            system_prompt,
+            connected_items,
+        ) = await asyncio.to_thread(prepare)
 
         async def event_gen():
             yield _sse({"type": "conversation", "conversation": conv})
@@ -408,7 +426,8 @@ def create_app(
                         yield _sse(ev)
                     elif ev["type"] == "done":
                         full_text = "".join(chunks)
-                        saved_msg = db.add_message(
+                        saved_msg = await asyncio.to_thread(
+                            db.add_message,
                             conv_id,
                             "assistant",
                             full_text,
@@ -443,40 +462,47 @@ def create_app(
             raise HTTPException(status_code=400, detail="Prompt or attachment is required")
 
         conv_id = body.conversation_id.strip()
-        conv = db.get_conversation(conv_id) if conv_id else None
-        if not conv:
-            title = (body.prompt or "Compare Chat").strip().replace("\n", " ")[:48] or "Compare Chat"
-            conv = db.create_conversation(title=title)
-            conv_id = conv["id"]
 
-        existing_msgs = db.list_messages(conv_id)
-        if not existing_msgs and conv["title"] == "New Chat":
-            title = (body.prompt or "Compare Chat").strip().replace("\n", " ")[:48]
-            conv = db.update_conversation(conv_id, title=title) or conv
+        # Same rationale as /api/chat/stream: keep SQLite I/O off the event loop.
+        def prepare():
+            nonlocal conv_id
+            conv = db.get_conversation(conv_id) if conv_id else None
+            if not conv:
+                title = (body.prompt or "Compare Chat").strip().replace("\n", " ")[:48] or "Compare Chat"
+                conv = db.create_conversation(title=title)
+                conv_id = conv["id"]
 
-        user_msg = db.add_message(
-            conv_id,
-            "user",
-            body.prompt,
-            attachments=body.attachments,
-            route_reason="Compare Mode",
-        )
-        history = existing_msgs + [{**user_msg, "attachments": body.attachments}]
+            existing_msgs = db.list_messages(conv_id)
+            if not existing_msgs and conv["title"] == "New Chat":
+                title = (body.prompt or "Compare Chat").strip().replace("\n", " ")[:48]
+                conv = db.update_conversation(conv_id, title=title) or conv
 
-        settings = db.get_settings_raw()
-        memory_enabled = settings.get("memory_enabled", "true").lower() == "true"
-        if memory_enabled and body.prompt.strip():
-            for mem_text, mem_cat in extract_memories_fast(body.prompt):
-                try:
-                    db.add_memory(mem_text, category=mem_cat)
-                except ValueError:
-                    pass
-        system_prompt = build_system_instruction(
-            settings.get("system_prompt", ""),
-            db.list_memories(),
-            memory_enabled=memory_enabled,
-        )
-        connected_items = db.get_connected_models()
+            user_msg = db.add_message(
+                conv_id,
+                "user",
+                body.prompt,
+                attachments=body.attachments,
+                route_reason="Compare Mode",
+            )
+            history = existing_msgs + [{**user_msg, "attachments": body.attachments}]
+
+            settings = db.get_settings_raw()
+            memory_enabled = settings.get("memory_enabled", "true").lower() == "true"
+            if memory_enabled and body.prompt.strip():
+                for mem_text, mem_cat in extract_memories_fast(body.prompt):
+                    try:
+                        db.add_memory(mem_text, category=mem_cat)
+                    except ValueError:
+                        pass
+            system_prompt = build_system_instruction(
+                settings.get("system_prompt", ""),
+                db.list_memories(),
+                memory_enabled=memory_enabled,
+            )
+            connected_items = db.get_connected_models()
+            return conv, history, system_prompt, connected_items
+
+        conv, history, system_prompt, connected_items = await asyncio.to_thread(prepare)
 
         async def event_gen():
             yield _sse({"type": "conversation", "conversation": conv})
@@ -527,20 +553,25 @@ def create_app(
                     yield _sse(item)
 
                 # Persist comparison results cleanly into DB
-                saved_msgs = []
-                for s_name in ("A", "B"):
-                    txt = "".join(slot_texts[s_name]).strip()
-                    if txt:
-                        m_info = slot_meta.get(s_name, {})
-                        saved = db.add_message(
-                            conv_id,
-                            "assistant",
-                            txt,
-                            provider_id=m_info.get("provider_id", ""),
-                            model_id=m_info.get("model_id", ""),
-                            route_reason=f"Compare {s_name}",
-                        )
-                        saved_msgs.append(saved)
+                def persist_compare_slots() -> list[dict[str, Any]]:
+                    msgs: list[dict[str, Any]] = []
+                    for name in ("A", "B"):
+                        text = "".join(slot_texts[name]).strip()
+                        if text:
+                            info = slot_meta.get(name, {})
+                            msgs.append(
+                                db.add_message(
+                                    conv_id,
+                                    "assistant",
+                                    text,
+                                    provider_id=info.get("provider_id", ""),
+                                    model_id=info.get("model_id", ""),
+                                    route_reason=f"Compare {name}",
+                                )
+                            )
+                    return msgs
+
+                saved_msgs = await asyncio.to_thread(persist_compare_slots)
                 yield _sse({"type": "done", "messages": saved_msgs})
             finally:
                 if not task.done():

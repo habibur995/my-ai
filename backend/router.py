@@ -16,6 +16,17 @@ from backend.providers.base import (
 )
 
 _NON_ASCII_RE = re.compile(r"[^\x00-\x7F]")
+
+# Static per-provider routing bonus (module-level: built once, not per call)
+_PROVIDER_BONUS: dict[str, float] = {
+    "gemini": 14.0,
+    "groq": 12.0,
+    "openrouter": 6.0,
+    "nvidia": 5.0,
+    "cohere": 4.0,
+    "huggingface": 2.0,
+    "ollama": 8.0,
+}
 _CODE_KEYWORDS = (
     "```",
     "def ",
@@ -78,18 +89,24 @@ class RateLimitTracker:
 
     def remaining_seconds(self, provider_id: str, model_id: str) -> int:
         now = time.monotonic()
+        key = (provider_id, model_id)
         with self._lock:
-            entry = self._cooldowns.get((provider_id, model_id))
+            entry = self._cooldowns.get(key)
             if not entry:
                 return 0
             until, _ = entry
             if until <= now:
-                del self._cooldowns[(provider_id, model_id)]
+                del self._cooldowns[key]
                 return 0
             return int(until - now) + 1
 
     def is_available(self, provider_id: str, model_id: str) -> bool:
         return self.remaining_seconds(provider_id, model_id) == 0
+
+    def availability_key(self, provider_id: str, model_id: str) -> tuple[int, int]:
+        """Single-lockup helper for sorting: (unavailable_flag, seconds_left)."""
+        seconds = self.remaining_seconds(provider_id, model_id)
+        return (1 if seconds else 0, seconds)
 
     def get_health_summary(self) -> list[dict[str, Any]]:
         now = time.monotonic()
@@ -159,15 +176,7 @@ def classify_prompt(
 
 
 def _score_model(model: ModelInfo, category: str) -> float:
-    provider_bonus = {
-        "gemini": 14.0,
-        "groq": 12.0,
-        "openrouter": 6.0,
-        "nvidia": 5.0,
-        "cohere": 4.0,
-        "huggingface": 2.0,
-        "ollama": 8.0,
-    }.get(model.provider_id, 0.0)
+    provider_bonus = _PROVIDER_BONUS.get(model.provider_id, 0.0)
 
     if category == "vision":
         if not model.vision:
@@ -252,21 +261,27 @@ def build_candidate_chain(
 
         backups.sort(
             key=lambda it: (
-                0 if active_tracker.is_available(it[0].provider_id, it[0].id) else 1,
+                *active_tracker.availability_key(it[0].provider_id, it[0].id),
                 -_score_model(it[0], category),
             )
         )
         return primary + backups
 
-    # Auto mode: rank all models by category score, healthy models first
-    filtered.sort(
-        key=lambda it: (
-            0 if active_tracker.is_available(it[0].provider_id, it[0].id) else 1,
-            active_tracker.remaining_seconds(it[0].provider_id, it[0].id),
-            -_score_model(it[0], category),
+    # Auto mode: rank all models by category score, healthy models first.
+    # Precompute sort keys once (O(n)) instead of re-running tracker lookups
+    # and scoring inside the comparator on every comparison (O(n log n)).
+    keyed = [
+        (
+            *active_tracker.availability_key(m.provider_id, m.id),
+            -_score_model(m, category),
+            idx,
+            item,
         )
-    )
-    return filtered
+        for idx, item in enumerate(filtered)
+        for m in (item[0],)
+    ]
+    keyed.sort()
+    return [item for *_ , _idx, item in keyed]
 
 
 async def _stream_single_model(

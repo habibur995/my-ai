@@ -20,6 +20,24 @@ from backend.providers.catalog import CURATED_MODELS, PROVIDER_MAP
 
 _GROQ_SKIP_KEYWORDS = ("whisper", "tts", "guard", "prompt-guard", "orpheus", "playai")
 
+_shared_client: httpx.AsyncClient | None = None
+
+
+def _get_client(timeout: httpx.Timeout) -> httpx.AsyncClient:
+    """Return a process-wide AsyncClient so TCP/TLS connections are pooled.
+
+    Creating a new client per request forced a fresh TLS handshake to every
+    provider on each chat turn; reusing one client amortizes that cost and
+    keeps keep-alive semantics (the client is never closed mid-request).
+    """
+    global _shared_client
+    if _shared_client is None or _shared_client.is_closed:
+        _shared_client = httpx.AsyncClient(
+            timeout=timeout,
+            limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
+        )
+    return _shared_client
+
 
 def is_openrouter_free(model_id: str, model_obj: dict[str, Any] | None = None) -> bool:
     """Strictly verify an OpenRouter model is free ($0/token or ':free' suffix)."""
@@ -110,27 +128,27 @@ async def test_and_discover(
     curated_map = {m.id: m for m in CURATED_MODELS.get(provider_id, [])}
 
     try:
-        async with httpx.AsyncClient(timeout=18.0) as client:
-            resp = await client.get(f"{clean_url}/models", headers=headers)
-            raw_models: list[dict[str, Any]] = []
+        client = _get_client(httpx.Timeout(18.0))
+        resp = await client.get(f"{clean_url}/models", headers=headers)
+        raw_models: list[dict[str, Any]] = []
 
-            if resp.status_code == 200:
-                payload = resp.json()
-                if isinstance(payload, dict):
-                    raw_models = payload.get("data") or payload.get("models") or []
-                elif isinstance(payload, list):
-                    raw_models = payload
-            elif provider_id == "ollama":
-                # Fallback to native Ollama /api/tags endpoint
-                root_url = clean_url.removesuffix("/v1")
-                tag_resp = await client.get(f"{root_url}/api/tags")
-                if tag_resp.status_code == 200:
-                    tags_data = tag_resp.json()
-                    raw_models = [{"id": m["name"]} for m in tags_data.get("models", []) if "name" in m]
-                else:
-                    return False, f"Local server not reachable at {clean_url} ({resp.status_code}).", []
+        if resp.status_code == 200:
+            payload = resp.json()
+            if isinstance(payload, dict):
+                raw_models = payload.get("data") or payload.get("models") or []
+            elif isinstance(payload, list):
+                raw_models = payload
+        elif provider_id == "ollama":
+            # Fallback to native Ollama /api/tags endpoint
+            root_url = clean_url.removesuffix("/v1")
+            tag_resp = await client.get(f"{root_url}/api/tags")
+            if tag_resp.status_code == 200:
+                tags_data = tag_resp.json()
+                raw_models = [{"id": m["name"]} for m in tags_data.get("models", []) if "name" in m]
             else:
-                return False, str(_classify_http_error(provider_id, resp.status_code, resp.text)), []
+                return False, f"Local server not reachable at {clean_url} ({resp.status_code}).", []
+        else:
+            return False, str(_classify_http_error(provider_id, resp.status_code, resp.text)), []
 
     except httpx.ConnectError:
         if provider_id == "ollama":
@@ -286,53 +304,55 @@ async def stream_chat(
         "temperature": 0.7,
     }
 
-    async with httpx.AsyncClient(timeout=httpx.Timeout(connect=15.0, read=120.0, write=30.0, pool=15.0)) as client:
-        try:
-            async with client.stream(
-                "POST",
-                f"{clean_url}/chat/completions",
-                headers=headers,
-                json=body,
-            ) as resp:
-                if resp.status_code != 200:
-                    err_bytes = await resp.aread()
-                    raise _classify_http_error(
-                        provider_id,
-                        resp.status_code,
-                        err_bytes.decode("utf-8", errors="replace"),
-                    )
+    client = _get_client(
+        httpx.Timeout(connect=15.0, read=120.0, write=30.0, pool=15.0)
+    )
+    try:
+        async with client.stream(
+            "POST",
+            f"{clean_url}/chat/completions",
+            headers=headers,
+            json=body,
+        ) as resp:
+            if resp.status_code != 200:
+                err_bytes = await resp.aread()
+                raise _classify_http_error(
+                    provider_id,
+                    resp.status_code,
+                    err_bytes.decode("utf-8", errors="replace"),
+                )
 
-                async for raw_line in resp.aiter_lines():
-                    line = raw_line.strip()
-                    if not line or not line.startswith("data:"):
-                        continue
-                    data_str = line[5:].strip()
-                    if data_str == "[DONE]":
-                        break
-                    try:
-                        chunk = json.loads(data_str)
-                    except json.JSONDecodeError:
-                        continue
+            async for raw_line in resp.aiter_lines():
+                line = raw_line.strip()
+                if not line or not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if data_str == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data_str)
+                except json.JSONDecodeError:
+                    continue
 
-                    if "error" in chunk and chunk["error"]:
-                        err_msg = str(chunk["error"])
-                        if "429" in err_msg or "rate" in err_msg.lower():
-                            raise RateLimitError(err_msg)
-                        raise ProviderError(err_msg)
+                if "error" in chunk and chunk["error"]:
+                    err_msg = str(chunk["error"])
+                    if "429" in err_msg or "rate" in err_msg.lower():
+                        raise RateLimitError(err_msg)
+                    raise ProviderError(err_msg)
 
-                    choices = chunk.get("choices") or []
-                    if not choices:
-                        continue
-                    delta = choices[0].get("delta") or {}
-                    content = delta.get("content")
-                    if isinstance(content, str) and content:
-                        yield content
-        except ProviderError:
-            raise
-        except httpx.ConnectError as exc:
-            raise ProviderError(f"Could not connect to {provider_id} ({clean_url}): {exc}") from exc
-        except httpx.HTTPError as exc:
-            raise ProviderError(f"Network error calling {provider_id}: {exc}") from exc
+                choices = chunk.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta") or {}
+                content = delta.get("content")
+                if isinstance(content, str) and content:
+                    yield content
+    except ProviderError:
+        raise
+    except httpx.ConnectError as exc:
+        raise ProviderError(f"Could not connect to {provider_id} ({clean_url}): {exc}") from exc
+    except httpx.HTTPError as exc:
+        raise ProviderError(f"Network error calling {provider_id}: {exc}") from exc
 
 
 async def transcribe_groq(
@@ -355,14 +375,14 @@ async def transcribe_groq(
         data["language"] = language.split("-")[0].lower()
 
     files = {"file": (filename, audio_bytes, "audio/wav")}
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        resp = await client.post(
-            "https://api.groq.com/openai/v1/audio/transcriptions",
-            headers=headers,
-            data=data,
-            files=files,
-        )
-        if resp.status_code != 200:
-            raise _classify_http_error("groq", resp.status_code, resp.text)
-        payload = resp.json()
-        return str(payload.get("text", "")).strip()
+    client = _get_client(httpx.Timeout(30.0))
+    resp = await client.post(
+        "https://api.groq.com/openai/v1/audio/transcriptions",
+        headers=headers,
+        data=data,
+        files=files,
+    )
+    if resp.status_code != 200:
+        raise _classify_http_error("groq", resp.status_code, resp.text)
+    payload = resp.json()
+    return str(payload.get("text", "")).strip()
