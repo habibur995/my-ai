@@ -387,33 +387,23 @@ def create_app(
 
     @app.post("/api/chat/stream", dependencies=[Depends(require_pin)])
     async def chat_stream(body: ChatStreamBody) -> StreamingResponse:
-        # NOTE: every SQLite call below is synchronous (file I/O + AES key
-        # decryption). Run the whole preparation phase in a worker thread so a
-        # chat turn never blocks the event loop (which would stall all active
-        # SSE streams and voice WebSockets on a single-user free host).
         conv_id = body.conversation_id.strip()
-        fallback_title = (
-            body.conversation_title.strip()
-            or (body.prompt or "Image / File Chat").strip().replace("\n", " ")[:48]
-            or "New Chat"
-        )
-        conv = db.ensure_conversation(conv_id, title=fallback_title)
-        conv_id = conv["id"]
-
-        if body.client_history and not db.list_messages(conv_id):
-            db.restore_backup(
-                conversations=[conv],
-                messages_by_conv={conv_id: body.client_history},
-            )
 
         def prepare():
             nonlocal conv_id
-            conv_id = body.conversation_id.strip()
-            conv = db.get_conversation(conv_id) if conv_id else None
-            if not conv:
-                initial_title = (body.prompt or "Image / File Chat").strip().replace("\n", " ")[:48] or "New Chat"
-                conv = db.create_conversation(title=initial_title)
-                conv_id = conv["id"]
+            fallback_title = (
+                body.conversation_title.strip()
+                or (body.prompt or "Image / File Chat").strip().replace("\n", " ")[:48]
+                or "New Chat"
+            )
+            conv = db.ensure_conversation(conv_id, title=fallback_title)
+            conv_id = conv["id"]
+
+            if body.client_history and not db.list_messages(conv_id):
+                db.restore_backup(
+                    conversations=[conv],
+                    messages_by_conv={conv_id: body.client_history},
+                )
 
             if body.regenerate:
                 db.delete_last_assistant_message(conv_id)
@@ -425,7 +415,10 @@ def create_app(
                     raise HTTPException(status_code=400, detail="Prompt or attachment is required")
                 existing_msgs = db.list_messages(conv_id)
                 if not existing_msgs and conv["title"] == "New Chat":
-                    new_title = (body.prompt or (body.attachments[0].get("name", "Chat") if body.attachments else "Chat")).strip().replace("\n", " ")[:48]
+                    new_title = (
+                        body.prompt
+                        or (body.attachments[0].get("name", "Chat") if body.attachments else "Chat")
+                    ).strip().replace("\n", " ")[:48]
                     conv = db.update_conversation(conv_id, title=new_title) or conv
 
                 user_msg = db.add_message(
@@ -437,7 +430,7 @@ def create_app(
                 history = existing_msgs + [
                     {
                         **user_msg,
-                        "attachments": body.attachments,  # Keep full attachments for current turn
+                        "attachments": body.attachments,
                     }
                 ]
 
@@ -456,30 +449,29 @@ def create_app(
             system_prompt = build_system_instruction(
                 settings.get("system_prompt", ""),
                 db.list_memories(),
+                recent_chats=db.get_recent_cross_chat_digest(exclude_conv_id=conv_id),
                 memory_enabled=memory_enabled,
             )
             connected_items = db.get_connected_models()
-            return conv, history, auto_fallback, saved_memories, system_prompt, connected_items
+            return (
+                conv,
+                history,
+                auto_fallback,
+                memory_enabled,
+                saved_memories,
+                system_prompt,
+                connected_items,
+            )
 
-        settings = db.get_settings_raw()
-        auto_fallback = settings.get("auto_fallback", "true").lower() == "true"
-        memory_enabled = settings.get("memory_enabled", "true").lower() == "true"
-
-        saved_memories: list[dict[str, Any]] = []
-        if memory_enabled and not body.regenerate and body.prompt.strip():
-            for mem_text, mem_cat in extract_memories_fast(body.prompt):
-                try:
-                    saved_memories.append(db.add_memory(mem_text, category=mem_cat))
-                except ValueError:
-                    pass
-
-        system_prompt = build_system_instruction(
-            settings.get("system_prompt", ""),
-            db.list_memories(),
-            recent_chats=db.get_recent_cross_chat_digest(exclude_conv_id=conv_id),
-            memory_enabled=memory_enabled,
-        )
-        connected_items = db.get_connected_models()
+        (
+            conv,
+            history,
+            auto_fallback,
+            memory_enabled,
+            saved_memories,
+            system_prompt,
+            connected_items,
+        ) = await asyncio.to_thread(prepare)
 
         async def event_gen():
             yield _sse({"type": "conversation", "conversation": conv})
@@ -552,49 +544,55 @@ def create_app(
             raise HTTPException(status_code=400, detail="Prompt or attachment is required")
 
         conv_id = body.conversation_id.strip()
-        cmp_title = (
-            body.conversation_title.strip()
-            or (body.prompt or "Compare Chat").strip().replace("\n", " ")[:48]
-            or "Compare Chat"
-        )
-        conv = db.ensure_conversation(conv_id, title=cmp_title)
-        conv_id = conv["id"]
 
-        if body.client_history and not db.list_messages(conv_id):
-            db.restore_backup(
-                conversations=[conv],
-                messages_by_conv={conv_id: body.client_history},
-            )
-
-        # Same rationale as /api/chat/stream: keep SQLite I/O off the event loop.
         def prepare():
             nonlocal conv_id
-            conv = db.get_conversation(conv_id) if conv_id else None
-            if not conv:
-                title = (body.prompt or "Compare Chat").strip().replace("\n", " ")[:48] or "Compare Chat"
-                conv = db.create_conversation(title=title)
-                conv_id = conv["id"]
+            cmp_title = (
+                body.conversation_title.strip()
+                or (body.prompt or "Compare Chat").strip().replace("\n", " ")[:48]
+                or "Compare Chat"
+            )
+            conv = db.ensure_conversation(conv_id, title=cmp_title)
+            conv_id = conv["id"]
+
+            if body.client_history and not db.list_messages(conv_id):
+                db.restore_backup(
+                    conversations=[conv],
+                    messages_by_conv={conv_id: body.client_history},
+                )
 
             existing_msgs = db.list_messages(conv_id)
             if not existing_msgs and conv["title"] == "New Chat":
                 title = (body.prompt or "Compare Chat").strip().replace("\n", " ")[:48]
                 conv = db.update_conversation(conv_id, title=title) or conv
 
-        settings = db.get_settings_raw()
-        memory_enabled = settings.get("memory_enabled", "true").lower() == "true"
-        if memory_enabled and body.prompt.strip():
-            for mem_text, mem_cat in extract_memories_fast(body.prompt):
-                try:
-                    db.add_memory(mem_text, category=mem_cat)
-                except ValueError:
-                    pass
-        system_prompt = build_system_instruction(
-            settings.get("system_prompt", ""),
-            db.list_memories(),
-            recent_chats=db.get_recent_cross_chat_digest(exclude_conv_id=conv_id),
-            memory_enabled=memory_enabled,
-        )
-        connected_items = db.get_connected_models()
+            user_msg = db.add_message(
+                conv_id,
+                "user",
+                body.prompt,
+                attachments=body.attachments,
+                route_reason="Compare Mode",
+            )
+            history = existing_msgs + [{**user_msg, "attachments": body.attachments}]
+
+            settings = db.get_settings_raw()
+            memory_enabled = settings.get("memory_enabled", "true").lower() == "true"
+            if memory_enabled and body.prompt.strip():
+                for mem_text, mem_cat in extract_memories_fast(body.prompt):
+                    try:
+                        db.add_memory(mem_text, category=mem_cat)
+                    except ValueError:
+                        pass
+            system_prompt = build_system_instruction(
+                settings.get("system_prompt", ""),
+                db.list_memories(),
+                recent_chats=db.get_recent_cross_chat_digest(exclude_conv_id=conv_id),
+                memory_enabled=memory_enabled,
+            )
+            connected_items = db.get_connected_models()
+            return conv, history, system_prompt, connected_items
+
+        conv, history, system_prompt, connected_items = await asyncio.to_thread(prepare)
 
         async def event_gen():
             yield _sse({"type": "conversation", "conversation": conv})

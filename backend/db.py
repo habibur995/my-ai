@@ -736,7 +736,7 @@ class Database:
         max_convs: int = 8,
     ) -> list[dict[str, Any]]:
         """Build a compact summary of recent past conversations so the AI remembers prior chats."""
-        with self._lock, self._connect() as conn:
+        with self._lock, self._session() as conn:
             convs = conn.execute(
                 """
                 SELECT id, title, updated_at

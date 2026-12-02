@@ -5,8 +5,10 @@ Supports Groq, OpenRouter (strict :free guard), NVIDIA NIM, Cohere, Hugging Face
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any, AsyncIterator
+import weakref
 
 import httpx
 
@@ -20,23 +22,21 @@ from backend.providers.catalog import CURATED_MODELS, PROVIDER_MAP
 
 _GROQ_SKIP_KEYWORDS = ("whisper", "tts", "guard", "prompt-guard", "orpheus", "playai")
 
-_shared_client: httpx.AsyncClient | None = None
+_LOOP_CLIENTS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = (
+    weakref.WeakKeyDictionary()
+)
 
 
-def _get_client(timeout: httpx.Timeout) -> httpx.AsyncClient:
-    """Return a process-wide AsyncClient so TCP/TLS connections are pooled.
-
-    Creating a new client per request forced a fresh TLS handshake to every
-    provider on each chat turn; reusing one client amortizes that cost and
-    keeps keep-alive semantics (the client is never closed mid-request).
-    """
-    global _shared_client
-    if _shared_client is None or _shared_client.is_closed:
-        _shared_client = httpx.AsyncClient(
-            timeout=timeout,
+def _get_client() -> httpx.AsyncClient:
+    """Return an event-loop-scoped AsyncClient so TCP/TLS connections are safely pooled."""
+    loop = asyncio.get_running_loop()
+    client = _LOOP_CLIENTS.get(loop)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(
             limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
         )
-    return _shared_client
+        _LOOP_CLIENTS[loop] = client
+    return client
 
 
 def is_openrouter_free(model_id: str, model_obj: dict[str, Any] | None = None) -> bool:
@@ -128,8 +128,8 @@ async def test_and_discover(
     curated_map = {m.id: m for m in CURATED_MODELS.get(provider_id, [])}
 
     try:
-        client = _get_client(httpx.Timeout(18.0))
-        resp = await client.get(f"{clean_url}/models", headers=headers)
+        client = _get_client()
+        resp = await client.get(f"{clean_url}/models", headers=headers, timeout=18.0)
         raw_models: list[dict[str, Any]] = []
 
         if resp.status_code == 200:
@@ -317,15 +317,15 @@ async def stream_chat(
         "temperature": 0.7,
     }
 
-    client = _get_client(
-        httpx.Timeout(connect=15.0, read=120.0, write=30.0, pool=15.0)
-    )
+    client = _get_client()
+    req_timeout = httpx.Timeout(connect=15.0, read=120.0, write=30.0, pool=15.0)
     try:
         async with client.stream(
             "POST",
             f"{clean_url}/chat/completions",
             headers=headers,
             json=body,
+            timeout=req_timeout,
         ) as resp:
             if resp.status_code != 200:
                 err_bytes = await resp.aread()
@@ -388,12 +388,13 @@ async def transcribe_groq(
         data["language"] = language.split("-")[0].lower()
 
     files = {"file": (filename, audio_bytes, "audio/wav")}
-    client = _get_client(httpx.Timeout(30.0))
+    client = _get_client()
     resp = await client.post(
         "https://api.groq.com/openai/v1/audio/transcriptions",
         headers=headers,
         data=data,
         files=files,
+        timeout=30.0,
     )
     if resp.status_code != 200:
         raise _classify_http_error("groq", resp.status_code, resp.text)

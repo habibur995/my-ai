@@ -54,18 +54,12 @@ _CLIENT_CACHE_LOCK = threading.Lock()
 
 
 def _get_cached_client(api_key: str) -> "genai.Client":
-    """Return a per-API-key cached genai.Client.
-
-    Constructing genai.Client on every call rebuilds its underlying HTTP
-    transport (TLS context + connection pool), which adds significant latency
-    to repeated requests. Clients are thread-safe, so we can share them.
-    """
+    """Return a per-API-key cached genai.Client with strict 30s HTTP timeout."""
     key = api_key.strip()
     with _CLIENT_CACHE_LOCK:
         client = _CLIENT_CACHE.get(key)
         if client is None:
-            client = genai.Client(api_key=key)
-            # Bound cache size defensively (keys are few, but be safe).
+            client = genai.Client(api_key=key, http_options={"timeout": 30_000})
             if len(_CLIENT_CACHE) > 64:
                 _CLIENT_CACHE.clear()
             _CLIENT_CACHE[key] = client
@@ -276,10 +270,7 @@ async def stream_chat(
 
     def _worker() -> None:
         try:
-            client = genai.Client(
-                api_key=api_key.strip(),
-                http_options={"timeout": 30_000},
-            )
+            client = _get_cached_client(api_key)
             cfg = (
                 types.GenerateContentConfig(system_instruction=system_instruction.strip())
                 if system_instruction.strip()
@@ -341,7 +332,7 @@ async def transcribe_audio(
     prompt = f"{lang_hint} Return ONLY the exact spoken transcript text with no commentary."
 
     def _run() -> str:
-        client = genai.Client(api_key=api_key.strip(), http_options={"timeout": 25_000})
+        client = _get_cached_client(api_key)
         resp = client.models.generate_content(
             model="gemini-3.5-flash-lite",
             contents=[
