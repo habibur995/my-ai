@@ -1,0 +1,75 @@
+name: Build FreeAI Hub Android APK
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'android-app/**'
+      - '.github/workflows/build-apk.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Generate Android release signing keystore
+        run: |
+          keytool -genkeypair -v \
+            -keystore "$RUNNER_TEMP/freeaihub-release.jks" \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -alias freeaihub \
+            -storepass freeaihub123 \
+            -keypass freeaihub123 \
+            -dname "CN=FreeAI Hub, OU=Mobile, O=FreeAI, L=Dhaka, S=Dhaka, C=BD"
+
+      - name: Build signed Release APK
+        working-directory: android-app
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/freeaihub-release.jks
+          KEYSTORE_PASSWORD: freeaihub123
+          KEY_ALIAS: freeaihub
+          KEY_PASSWORD: freeaihub123
+        run: |
+          gradle assembleRelease --no-daemon --stacktrace
+          cp app/build/outputs/apk/release/app-release.apk ../FreeAI-Hub.apk
+          ls -lh ../FreeAI-Hub.apk
+
+      - name: Upload APK workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FreeAI-Hub-APK
+          path: FreeAI-Hub.apk
+
+      - name: Publish APK to GitHub Release (latest)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          name: FreeAI Hub Android App (v1.0.0)
+          body: |
+            ## FreeAI Hub Android App (.apk)
+            - **যেকোনো জায়গা থেকে + মোবাইলে Live Voice Mic** ব্যবহারের জন্য নেটিভ Android অ্যাপ।
+            - বিল্ট-ইন মাইক্রোফোন পারমিশন (`RECORD_AUDIO` + WebRTC Live Voice), ছবি/ফাইল আপলোড, ডার্ক থিম এবং লোকাল মেমোরি ব্যাকআপ সাপোর্ট।
+            - ক্লাউড সার্ভার: `https://free-ai-hub-m2b3.onrender.com/`
+          files: FreeAI-Hub.apk
+          draft: false
+          prerelease: false
+          make_latest: true

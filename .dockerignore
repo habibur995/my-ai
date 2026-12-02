@@ -10,3 +10,6 @@ tests/
 start.bat
 start_mobile_tunnel.bat
 *.log
+android-app/
+.github/
+*.apk

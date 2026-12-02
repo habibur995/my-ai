@@ -6,3 +6,9 @@ __pycache__/
 .pytest_cache/
 .env
 *.log
+android-app/.gradle/
+android-app/build/
+android-app/app/build/
+*.jks
+*.keystore
+*.apk
