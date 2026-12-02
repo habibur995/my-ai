@@ -7,7 +7,8 @@ import os
 import sqlite3
 import threading
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -39,6 +40,7 @@ class Database:
         ensure_data_dir(self.db_path.parent)
         self.vault = vault or KeyVault(self.db_path.parent / ".vault.key")
         self._lock = threading.RLock()
+        self._conn_local = threading.local()
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
@@ -46,10 +48,41 @@ class Database:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA journal_mode = WAL")
+        # Perf: keep dirty pages in a generous in-memory cache and let the OS
+        # batch fsyncs (safe with WAL). Big win for write-heavy chat workloads.
+        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute("PRAGMA cache_size = -8000")  # ~8 MB
+        conn.execute("PRAGMA temp_store = MEMORY")
         return conn
 
+    @contextmanager
+    def _session(self) -> Iterator[sqlite3.Connection]:
+        """Reuse one connection per logical request/operation.
+
+        Opening a fresh SQLite connection per query re-ran several PRAGMAs
+        (including a journal_mode probe) on every call; e.g. a single provider
+        list did ~56 connect/close cycles. A thread-local cached connection
+        eliminates that overhead while preserving identical semantics:
+        exiting without an exception commits, an exception rolls back.
+        """
+        conn = getattr(self._conn_local, "conn", None)
+        if conn is not None:
+            yield conn
+            return
+        conn = self._connect()
+        self._conn_local.conn = conn
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+            self._conn_local.conn = None
+
     def _init_schema(self) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._session() as conn:
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS provider_keys (
@@ -87,6 +120,12 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_messages_conv
                     ON messages(conversation_id, created_at);
 
+                CREATE INDEX IF NOT EXISTS idx_messages_conv_created
+                    ON messages(conversation_id, created_at DESC);
+
+                CREATE INDEX IF NOT EXISTS idx_conversations_list
+                    ON conversations(pinned DESC, updated_at DESC);
+
                 CREATE TABLE IF NOT EXISTS app_settings (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
@@ -113,7 +152,7 @@ class Database:
     # ------------------------------------------------------------------
 
     def get_settings_raw(self) -> dict[str, str]:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._session() as conn:
             rows = conn.execute("SELECT key, value FROM app_settings").fetchall()
             out = dict(DEFAULT_SETTINGS)
             for row in rows:
@@ -129,7 +168,7 @@ class Database:
         }
 
     def update_settings(self, updates: dict[str, Any]) -> dict[str, Any]:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._session() as conn:
             for key, value in updates.items():
                 if key == "access_pin":
                     pin_str = "" if value is None else str(value).strip()
@@ -178,7 +217,7 @@ class Database:
             raise ValueError(f"Unknown provider: {provider_id}")
         spec = PROVIDER_MAP[provider_id]
 
-        with self._lock, self._connect() as conn:
+        with self._lock, self._session() as conn:
             existing = conn.execute(
                 "SELECT * FROM provider_keys WHERE provider_id = ?",
                 (provider_id,),
@@ -249,23 +288,29 @@ class Database:
                     final_msg,
                 ),
             )
-            conn.commit()
-        return self.get_provider_public(provider_id)
+            # Read-back inside the same session (one connect instead of three)
+            return self._provider_public_on(conn, provider_id)
 
     def delete_provider(self, provider_id: str) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._session() as conn:
             conn.execute("DELETE FROM provider_keys WHERE provider_id = ?", (provider_id,))
             conn.commit()
 
     def get_provider_secret(self, provider_id: str) -> dict[str, Any] | None:
+        with self._lock, self._session() as conn:
+            return self._provider_secret_on(conn, provider_id)
+
+    def _provider_secret_on(
+        self, conn: sqlite3.Connection, provider_id: str
+    ) -> dict[str, Any] | None:
+        """Provider secret payload; runs on an existing session connection."""
         spec = PROVIDER_MAP.get(provider_id)
         if not spec:
             return None
-        with self._lock, self._connect() as conn:
-            row = conn.execute(
-                "SELECT * FROM provider_keys WHERE provider_id = ?",
-                (provider_id,),
-            ).fetchone()
+        row = conn.execute(
+            "SELECT * FROM provider_keys WHERE provider_id = ?",
+            (provider_id,),
+        ).fetchone()
         if not row:
             return None
         api_key = self.vault.decrypt(row["encrypted_key"])
@@ -286,8 +331,13 @@ class Database:
         }
 
     def get_provider_public(self, provider_id: str) -> dict[str, Any]:
+        with self._lock, self._session() as conn:
+            return self._provider_public_on(conn, provider_id)
+
+    def _provider_public_on(self, conn: sqlite3.Connection, provider_id: str) -> dict[str, Any]:
+        """Public provider payload; runs on an existing session connection."""
         spec = PROVIDER_MAP[provider_id]
-        secret = self.get_provider_secret(provider_id)
+        secret = self._provider_secret_on(conn, provider_id)
         if not secret:
             default_models = [m.to_dict() for m in CURATED_MODELS.get(provider_id, [])]
             return {
@@ -339,26 +389,30 @@ class Database:
         }
 
     def list_providers_public(self) -> list[dict[str, Any]]:
-        return [self.get_provider_public(spec.id) for spec in PROVIDER_SPECS]
+        # One session/connection for all providers (was N separate connects)
+        with self._lock, self._session() as conn:
+            return [self._provider_public_on(conn, spec.id) for spec in PROVIDER_SPECS]
 
     def get_connected_models(self) -> list[tuple[ModelInfo, dict[str, Any]]]:
         """Return all enabled models from connected providers along with provider secrets."""
         results: list[tuple[ModelInfo, dict[str, Any]]] = []
-        for spec in PROVIDER_SPECS:
-            secret = self.get_provider_secret(spec.id)
-            if not secret or not secret["enabled"]:
-                continue
-            if spec.requires_key and not secret["api_key"]:
-                continue
-            if not spec.requires_key and secret["status"] != "ok":
-                continue
-            if secret["status"] == "auth_error":
-                continue
-            models = secret["models"] or CURATED_MODELS.get(spec.id, [])
-            for model in models:
-                if not model.free_verified:
+        # One session/connection for the full provider scan (was N connects)
+        with self._lock, self._session() as conn:
+            for spec in PROVIDER_SPECS:
+                secret = self._provider_secret_on(conn, spec.id)
+                if not secret or not secret["enabled"]:
                     continue
-                results.append((model, secret))
+                if spec.requires_key and not secret["api_key"]:
+                    continue
+                if not spec.requires_key and secret["status"] != "ok":
+                    continue
+                if secret["status"] == "auth_error":
+                    continue
+                models = secret["models"] or CURATED_MODELS.get(spec.id, [])
+                for model in models:
+                    if not model.free_verified:
+                        continue
+                    results.append((model, secret))
         return results
 
     # ------------------------------------------------------------------
@@ -368,7 +422,7 @@ class Database:
     def create_conversation(self, title: str = "New Chat", conv_id: str = "") -> dict[str, Any]:
         cid = (conv_id or "").strip()[:32] or uuid.uuid4().hex[:12]
         now = _utc_now()
-        with self._lock, self._connect() as conn:
+        with self._lock, self._session() as conn:
             conn.execute(
                 """
                 INSERT OR IGNORE INTO conversations(id, title, pinned, created_at, updated_at)
@@ -390,7 +444,7 @@ class Database:
         return self.create_conversation(title=title)
 
     def get_conversation(self, conversation_id: str) -> dict[str, Any] | None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._session() as conn:
             row = conn.execute(
                 "SELECT * FROM conversations WHERE id = ?",
                 (conversation_id,),
@@ -406,7 +460,7 @@ class Database:
         }
 
     def list_conversations(self, search: str = "", limit: int = 80) -> list[dict[str, Any]]:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._session() as conn:
             if search.strip():
                 pattern = f"%{search.strip()}%"
                 rows = conn.execute(
@@ -447,7 +501,7 @@ class Database:
         title: str | None = None,
         pinned: bool | None = None,
     ) -> dict[str, Any] | None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._session() as conn:
             row = conn.execute(
                 "SELECT * FROM conversations WHERE id = ?",
                 (conversation_id,),
@@ -470,7 +524,7 @@ class Database:
         return self.get_conversation(conversation_id)
 
     def delete_conversation(self, conversation_id: str) -> bool:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._session() as conn:
             cur = conn.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
             conn.commit()
             return cur.rowcount > 0
@@ -501,7 +555,7 @@ class Database:
                 item["data"] = data
             safe_att.append(item)
 
-        with self._lock, self._connect() as conn:
+        with self._lock, self._session() as conn:
             conn.execute(
                 """
                 INSERT INTO messages(
@@ -539,7 +593,7 @@ class Database:
         }
 
     def list_messages(self, conversation_id: str) -> list[dict[str, Any]]:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._session() as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM messages
@@ -570,7 +624,7 @@ class Database:
         return out
 
     def delete_last_assistant_message(self, conversation_id: str) -> bool:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._session() as conn:
             row = conn.execute(
                 """
                 SELECT id, role FROM messages
@@ -591,7 +645,7 @@ class Database:
     # ------------------------------------------------------------------
 
     def list_memories(self, limit: int = 60) -> list[dict[str, Any]]:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._session() as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM memories
@@ -618,7 +672,7 @@ class Database:
         cat = (category or "general").strip()[:32] or "general"
         now = _utc_now()
 
-        with self._lock, self._connect() as conn:
+        with self._lock, self._session() as conn:
             existing = conn.execute(
                 "SELECT * FROM memories WHERE LOWER(content) = LOWER(?)",
                 (clean,),
@@ -664,13 +718,13 @@ class Database:
         }
 
     def delete_memory(self, memory_id: str) -> bool:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._session() as conn:
             cur = conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
             conn.commit()
             return cur.rowcount > 0
 
     def clear_memories(self) -> int:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._session() as conn:
             cur = conn.execute("DELETE FROM memories")
             conn.commit()
             return cur.rowcount
@@ -740,7 +794,7 @@ class Database:
         restored_mems = 0
         now = _utc_now()
 
-        with self._lock, self._connect() as conn:
+        with self._lock, self._session() as conn:
             for c in (conversations or [])[:60]:
                 cid = str(c.get("id") or "").strip()[:32]
                 if not cid:
