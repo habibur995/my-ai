@@ -365,19 +365,29 @@ class Database:
     # Conversations & Messages
     # ------------------------------------------------------------------
 
-    def create_conversation(self, title: str = "New Chat") -> dict[str, Any]:
-        conv_id = uuid.uuid4().hex[:12]
+    def create_conversation(self, title: str = "New Chat", conv_id: str = "") -> dict[str, Any]:
+        cid = (conv_id or "").strip()[:32] or uuid.uuid4().hex[:12]
         now = _utc_now()
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO conversations(id, title, pinned, created_at, updated_at)
+                INSERT OR IGNORE INTO conversations(id, title, pinned, created_at, updated_at)
                 VALUES (?, ?, 0, ?, ?)
                 """,
-                (conv_id, title.strip() or "New Chat", now, now),
+                (cid, title.strip() or "New Chat", now, now),
             )
             conn.commit()
-        return self.get_conversation(conv_id)  # type: ignore[return-value]
+        return self.get_conversation(cid)  # type: ignore[return-value]
+
+    def ensure_conversation(self, conversation_id: str = "", title: str = "New Chat") -> dict[str, Any]:
+        """Return existing conversation or create it preserving conversation_id across restarts."""
+        clean_id = (conversation_id or "").strip()[:32]
+        if clean_id:
+            existing = self.get_conversation(clean_id)
+            if existing:
+                return existing
+            return self.create_conversation(title=title, conv_id=clean_id)
+        return self.create_conversation(title=title)
 
     def get_conversation(self, conversation_id: str) -> dict[str, Any] | None:
         with self._lock, self._connect() as conn:
@@ -664,6 +674,58 @@ class Database:
             cur = conn.execute("DELETE FROM memories")
             conn.commit()
             return cur.rowcount
+
+    def get_recent_cross_chat_digest(
+        self,
+        *,
+        exclude_conv_id: str = "",
+        max_convs: int = 8,
+    ) -> list[dict[str, Any]]:
+        """Build a compact summary of recent past conversations so the AI remembers prior chats."""
+        with self._lock, self._connect() as conn:
+            convs = conn.execute(
+                """
+                SELECT id, title, updated_at
+                FROM conversations
+                WHERE id != ?
+                ORDER BY pinned DESC, updated_at DESC
+                LIMIT ?
+                """,
+                (exclude_conv_id or "", max_convs),
+            ).fetchall()
+
+            digest: list[dict[str, Any]] = []
+            for c in convs:
+                msgs = conn.execute(
+                    """
+                    SELECT role, content
+                    FROM messages
+                    WHERE conversation_id = ?
+                    ORDER BY created_at DESC, rowid DESC
+                    LIMIT 4
+                    """,
+                    (c["id"],),
+                ).fetchall()
+                if not msgs:
+                    continue
+                turns = [
+                    {
+                        "role": m["role"],
+                        "snippet": " ".join(str(m["content"] or "").split())[:180],
+                    }
+                    for m in reversed(msgs)
+                    if str(m["content"] or "").strip()
+                ]
+                if turns:
+                    digest.append(
+                        {
+                            "id": c["id"],
+                            "title": c["title"],
+                            "updated_at": c["updated_at"],
+                            "turns": turns,
+                        }
+                    )
+            return digest
 
     def restore_backup(
         self,

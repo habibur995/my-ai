@@ -456,3 +456,39 @@ def test_background_memory_extraction_injection_and_sync_restore(isolated_env) -
         },
     )
     assert restore_again.json()["restored"] == {"conversations": 0, "messages": 0, "memories": 0}
+
+    # Verify X-Server-Boot-Id header & cross-chat digest recall + cold-start client_history recovery
+    h_resp = client.get("/api/health")
+    assert h_resp.headers.get("X-Server-Boot-Id")
+    assert h_resp.json().get("boot_id") == h_resp.headers["X-Server-Boot-Id"]
+
+    captured_followup_sys: list[str] = []
+    captured_followup_msgs: list[list[dict[str, Any]]] = []
+
+    async def fake_stream_followup(**kwargs):
+        captured_followup_sys.append(kwargs.get("system_instruction", ""))
+        captured_followup_msgs.append(kwargs.get("messages", []))
+        yield "সব মনে আছে!"
+
+    with patch("backend.providers.gemini_provider.stream_chat", side_effect=fake_stream_followup):
+        r_cold = client.post(
+            "/api/chat/stream",
+            json={
+                "conversation_id": "surviving_conv_99",
+                "conversation_title": "কোল্ড স্টার্ট চ্যাট",
+                "client_history": [
+                    {"id": "h1", "role": "user", "content": "আমার প্রজেক্টের নাম FreeAI Hub"},
+                    {"id": "h2", "role": "assistant", "content": "দারুণ প্রজেক্ট!"},
+                ],
+                "prompt": "প্রজেক্টের নাম কী ছিল এবং আগের চ্যাটে কী বলেছিলাম?",
+                "mode": "auto",
+            },
+        )
+        assert r_cold.status_code == 200
+        assert '"id": "surviving_conv_99"' in r_cold.text
+
+    # Exact conversation_id preserved AND client_history restored AND cross-chat digest injected!
+    assert db.get_conversation("surviving_conv_99") is not None
+    assert len(captured_followup_msgs[0]) == 3
+    assert "FreeAI Hub" in captured_followup_msgs[0][0]["content"]
+    assert "পুরনো চ্যাট" in captured_followup_sys[0]

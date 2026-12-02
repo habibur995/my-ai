@@ -222,6 +222,7 @@ async def handle_voice_websocket(ws: WebSocket, db: Database) -> None:
     effective_sys_prompt = build_system_instruction(
         settings.get("system_prompt", ""),
         db.list_memories(),
+        recent_chats=db.get_recent_cross_chat_digest(exclude_conv_id=conversation_id),
         memory_enabled=memory_enabled,
     )
 
@@ -562,9 +563,12 @@ async def _run_universal_voice_loop(
                     )
                     sentences, tts_buffer = _pop_complete_sentences(tts_buffer)
                     for sent in sentences:
-                        mp3_bytes, voice_name = await synthesize_edge_tts(
-                            sent, language=language, gender=gender
-                        )
+                        try:
+                            mp3_bytes, voice_name = await synthesize_edge_tts(
+                                sent, language=language, gender=gender
+                            )
+                        except Exception:
+                            mp3_bytes, voice_name = b"", ""
                         if mp3_bytes:
                             await _safe_send_json(
                                 ws,
@@ -576,9 +580,12 @@ async def _run_universal_voice_loop(
                             )
 
             if tts_buffer.strip():
-                mp3_bytes, voice_name = await synthesize_edge_tts(
-                    tts_buffer.strip(), language=language, gender=gender
-                )
+                try:
+                    mp3_bytes, voice_name = await synthesize_edge_tts(
+                        tts_buffer.strip(), language=language, gender=gender
+                    )
+                except Exception:
+                    mp3_bytes, voice_name = b"", ""
                 if mp3_bytes:
                     await _safe_send_json(
                         ws,

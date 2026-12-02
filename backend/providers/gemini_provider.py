@@ -54,9 +54,19 @@ def _classify_gemini_error(exc: Exception) -> ProviderError:
     lower = msg.lower()
     if any(
         tok in lower
-        for tok in ("429", "resource_exhausted", "rate limit", "quota", "too many requests")
+        for tok in (
+            "429",
+            "503",
+            "resource_exhausted",
+            "unavailable",
+            "high demand",
+            "overloaded",
+            "rate limit",
+            "quota",
+            "too many requests",
+        )
     ):
-        return RateLimitError(f"Gemini free quota/rate limit reached: {msg[:240]}")
+        return RateLimitError(f"Gemini model busy/quota reached: {msg[:240]}")
     if any(
         tok in lower
         for tok in (
@@ -234,65 +244,33 @@ async def stream_chat(
     messages: list[dict[str, Any]],
     system_instruction: str = "",
 ) -> AsyncIterator[str]:
-    """Stream text deltas from Gemini via the Interactions API (with Gemma fallback)."""
+    """Stream text deltas from Gemini/Gemma with strict timeouts and fast 503/429 failover."""
     queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
     loop = asyncio.get_running_loop()
     cancel_flag = threading.Event()
 
     def _worker() -> None:
-        emitted_any = False
         try:
-            client = genai.Client(api_key=api_key.strip())
-            steps = _build_interaction_steps(messages)
-
-            try:
-                kwargs: dict[str, Any] = {
-                    "model": model_id,
-                    "input": steps,
-                    "store": False,
-                    "stream": True,
-                }
-                if system_instruction.strip():
-                    kwargs["system_instruction"] = system_instruction.strip()
-
-                stream = client.interactions.create(**kwargs)
-                for event in stream:
-                    if cancel_flag.is_set():
-                        break
-                    if getattr(event, "event_type", None) == "step.delta":
-                        delta = getattr(event, "delta", None)
-                        if delta is not None and getattr(delta, "type", None) == "text":
-                            txt = getattr(delta, "text", None) or ""
-                            if txt:
-                                emitted_any = True
-                                loop.call_soon_threadsafe(queue.put_nowait, ("delta", txt))
-            except Exception as primary_exc:
-                # Some open models (like Gemma 4) or previews may require generate_content_stream
-                if emitted_any:
-                    raise
-                lower = str(primary_exc).lower()
-                if any(
-                    tok in lower
-                    for tok in ("429", "resource_exhausted", "401", "403", "api_key_invalid")
-                ):
-                    raise
-                cfg = (
-                    types.GenerateContentConfig(system_instruction=system_instruction.strip())
-                    if system_instruction.strip()
-                    else None
-                )
-                contents = _build_generate_contents(messages)
-                for chunk in client.models.generate_content_stream(
-                    model=model_id,
-                    contents=contents,
-                    config=cfg,
-                ):
-                    if cancel_flag.is_set():
-                        break
-                    txt = getattr(chunk, "text", None) or ""
-                    if txt:
-                        emitted_any = True
-                        loop.call_soon_threadsafe(queue.put_nowait, ("delta", txt))
+            client = genai.Client(
+                api_key=api_key.strip(),
+                http_options={"timeout": 30_000},
+            )
+            cfg = (
+                types.GenerateContentConfig(system_instruction=system_instruction.strip())
+                if system_instruction.strip()
+                else None
+            )
+            contents = _build_generate_contents(messages)
+            for chunk in client.models.generate_content_stream(
+                model=model_id,
+                contents=contents,
+                config=cfg,
+            ):
+                if cancel_flag.is_set():
+                    break
+                txt = getattr(chunk, "text", None) or ""
+                if txt:
+                    loop.call_soon_threadsafe(queue.put_nowait, ("delta", txt))
 
             loop.call_soon_threadsafe(queue.put_nowait, ("done", None))
         except Exception as exc:
@@ -301,10 +279,18 @@ async def stream_chat(
     thread = threading.Thread(target=_worker, daemon=True)
     thread.start()
 
+    got_first_token = False
     try:
         while True:
-            kind, payload = await queue.get()
+            wait_sec = 45.0 if got_first_token else 20.0
+            try:
+                kind, payload = await asyncio.wait_for(queue.get(), timeout=wait_sec)
+            except asyncio.TimeoutError as exc:
+                raise RateLimitError(
+                    f"Gemini model '{model_id}' timed out after {int(wait_sec)}s; switching model."
+                ) from exc
             if kind == "delta":
+                got_first_token = True
                 yield payload
             elif kind == "error":
                 raise payload
@@ -328,19 +314,17 @@ async def transcribe_audio(
         else f"The spoken language is likely {language}. Transcribe faithfully."
     )
     prompt = f"{lang_hint} Return ONLY the exact spoken transcript text with no commentary."
-    b64 = base64.b64encode(audio_bytes).decode("ascii")
 
     def _run() -> str:
-        client = genai.Client(api_key=api_key.strip())
-        interaction = client.interactions.create(
+        client = genai.Client(api_key=api_key.strip(), http_options={"timeout": 25_000})
+        resp = client.models.generate_content(
             model="gemini-3.5-flash-lite",
-            store=False,
-            input=[
-                {"type": "text", "text": prompt},
-                {"type": "audio", "data": b64, "mime_type": mime_type},
+            contents=[
+                types.Part.from_text(text=prompt),
+                types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
             ],
         )
-        return (interaction.output_text or "").strip()
+        return (getattr(resp, "text", None) or "").strip()
 
     try:
         return await asyncio.to_thread(_run)

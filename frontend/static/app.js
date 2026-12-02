@@ -14,6 +14,10 @@
 
   const state = {
     pin: localStorage.getItem(PIN_STORAGE_KEY) || sessionStorage.getItem(PIN_STORAGE_KEY) || '',
+    serverBootId: '',
+    syncInFlight: null,
+    deletedConvIds: new Set(),
+    deletedMemKeys: new Set(),
     settings: {},
     providers: [],
     conversations: [],
@@ -133,26 +137,65 @@
     };
   }
 
+  function mergeConversations(serverConvs = [], localConvs = []) {
+    const byId = new Map();
+    for (const c of localConvs || []) {
+      if (c && c.id && !state.deletedConvIds.has(c.id)) {
+        byId.set(c.id, { ...c });
+      }
+    }
+    for (const c of serverConvs || []) {
+      if (!c || !c.id || state.deletedConvIds.has(c.id)) continue;
+      const prev = byId.get(c.id);
+      if (!prev || String(c.updated_at || '') >= String(prev.updated_at || '')) {
+        byId.set(c.id, { ...c });
+      }
+    }
+    return Array.from(byId.values()).sort((a, b) => {
+      if (Boolean(b.pinned) !== Boolean(a.pinned)) return b.pinned ? 1 : -1;
+      return String(b.updated_at || '').localeCompare(String(a.updated_at || ''));
+    });
+  }
+
+  function mergeMemories(serverMems = [], localMems = []) {
+    const byKey = new Map();
+    for (const m of [...(serverMems || []), ...(localMems || [])]) {
+      if (!m || !m.content) continue;
+      const key = String(m.content).trim().toLowerCase();
+      if (!key || state.deletedMemKeys.has(key) || (m.id && state.deletedMemKeys.has(m.id))) {
+        continue;
+      }
+      if (!byKey.has(key)) {
+        byKey.set(key, { ...m });
+      }
+    }
+    return Array.from(byKey.values());
+  }
+
   function saveLocalBackup() {
     try {
+      const existing = readLocalBackup();
+      if (existing && !state.conversations.length && Array.isArray(existing.conversations) && existing.conversations.length) {
+        // Guard against accidental wipe before merge completes
+        state.conversations = mergeConversations([], existing.conversations);
+      }
       if (state.activeConvId && state.messages.length) {
         state.messagesCache[state.activeConvId] = state.messages
           .filter((m) => m && (m.content || (m.attachments && m.attachments.length)))
           .slice(-120)
           .map(trimMsgForBackup);
       }
-      const validIds = new Set(state.conversations.map((c) => c.id));
       const trimmedMsgs = {};
-      for (const c of state.conversations.slice(0, 45)) {
-        if (state.messagesCache[c.id]) {
+      for (const c of state.conversations.slice(0, 60)) {
+        if (!state.deletedConvIds.has(c.id) && state.messagesCache[c.id]) {
           trimmedMsgs[c.id] = state.messagesCache[c.id];
         }
       }
-      for (const key of Object.keys(state.messagesCache)) {
-        if (!validIds.has(key)) delete state.messagesCache[key];
+      for (const delId of state.deletedConvIds) {
+        delete state.messagesCache[delId];
       }
       const payload = {
-        v: 1,
+        v: 2,
         updatedAt: Date.now(),
         activeConvId: state.activeConvId,
         mode: state.mode,
@@ -160,7 +203,9 @@
         selectedProvider: state.selectedProvider,
         selectedModel: state.selectedModel,
         theme: state.settings.theme || 'dark',
-        conversations: state.conversations.slice(0, 45),
+        deletedConvIds: Array.from(state.deletedConvIds).slice(-200),
+        deletedMemKeys: Array.from(state.deletedMemKeys).slice(-200),
+        conversations: state.conversations.slice(0, 60),
         messagesByConv: trimmedMsgs,
         memories: state.memories.slice(0, 60),
       };
@@ -168,6 +213,45 @@
     } catch {
       // Ignore quota errors gracefully
     }
+  }
+
+  async function syncLocalBackupToServer() {
+    if (state.syncInFlight) return state.syncInFlight;
+    const backup = readLocalBackup();
+    const convs = state.conversations.length ? state.conversations : (backup?.conversations || []);
+    const msgsByConv = Object.keys(state.messagesCache).length
+      ? state.messagesCache
+      : (backup?.messagesByConv || {});
+    const mems = state.memories.length ? state.memories : (backup?.memories || []);
+    if (!convs.length && !mems.length) return null;
+
+    state.syncInFlight = (async () => {
+      try {
+        const headers = { 'Content-Type': 'application/json' };
+        if (state.pin) headers['X-Access-Pin'] = state.pin;
+        const resp = await fetch('/api/sync/restore', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            conversations: convs.filter((c) => c?.id && !state.deletedConvIds.has(c.id)),
+            messages_by_conv: msgsByConv,
+            memories: mems.filter(
+              (m) => m?.content && !state.deletedMemKeys.has(String(m.content).trim().toLowerCase())
+            ),
+          }),
+        });
+        if (resp.ok) {
+          const bootHdr = resp.headers.get('X-Server-Boot-Id');
+          if (bootHdr) state.serverBootId = bootHdr;
+          return await resp.json();
+        }
+      } catch {}
+      return null;
+    })().finally(() => {
+      state.syncInFlight = null;
+    });
+
+    return state.syncInFlight;
   }
 
   function toast(message, kind = 'info') {
@@ -252,6 +336,15 @@
       headers.set('X-Access-Pin', state.pin);
     }
     const resp = await fetch(url, { ...options, headers });
+    const bootHdr = resp.headers.get('X-Server-Boot-Id');
+    if (bootHdr) {
+      if (state.serverBootId && state.serverBootId !== bootHdr && url !== '/api/sync/restore') {
+        state.serverBootId = bootHdr;
+        syncLocalBackupToServer();
+      } else {
+        state.serverBootId = bootHdr;
+      }
+    }
     if (resp.status === 401) {
       state.pin = '';
       localStorage.removeItem(PIN_STORAGE_KEY);
@@ -527,9 +620,15 @@
         await refreshConversations();
       });
       delBtn.addEventListener('click', async () => {
-        await apiFetch(`/api/conversations/${c.id}`, { method: 'DELETE' });
+        state.deletedConvIds.add(c.id);
+        delete state.messagesCache[c.id];
+        state.conversations = state.conversations.filter((x) => x.id !== c.id);
+        saveLocalBackup();
+        await apiFetch(`/api/conversations/${c.id}`, { method: 'DELETE' }).catch(() => {});
         if (state.activeConvId === c.id) {
           startNewChat();
+        } else {
+          renderConversations();
         }
         await refreshConversations();
       });
@@ -542,9 +641,20 @@
       ? `/api/conversations?q=${encodeURIComponent(query)}`
       : '/api/conversations';
     const resp = await apiFetch(url);
-    state.conversations = await resp.json();
+    if (!resp.ok) return;
+    const serverList = await resp.json();
+    if (query) {
+      const qLower = query.toLowerCase();
+      const localMatches = state.conversations.filter((c) =>
+        String(c.title || '').toLowerCase().includes(qLower)
+      );
+      state.conversations = mergeConversations(serverList, localMatches);
+    } else {
+      const backup = readLocalBackup();
+      state.conversations = mergeConversations(serverList, backup?.conversations || state.conversations);
+      saveLocalBackup();
+    }
     renderConversations();
-    if (!query) saveLocalBackup();
   }
 
   async function loadConversation(convId) {
@@ -553,12 +663,16 @@
     if (!resp.ok) {
       if (state.messagesCache[convId]) {
         state.messages = state.messagesCache[convId];
+        // Re-sync missing conversation back to server so follow-up turns have full context
+        syncLocalBackupToServer();
       } else {
         state.activeConvId = '';
         state.messages = [];
       }
     } else {
-      state.messages = await resp.json();
+      const serverMsgs = await resp.json();
+      const cachedMsgs = state.messagesCache[convId] || [];
+      state.messages = serverMsgs.length >= cachedMsgs.length ? serverMsgs : cachedMsgs;
       state.messagesCache[convId] = state.messages.map(trimMsgForBackup);
     }
     renderMessages();
@@ -812,6 +926,13 @@
       els.chatScroll.scrollTop = els.chatScroll.scrollHeight;
     };
 
+    const priorMessages = state.messages
+      .slice(0, -2)
+      .filter((m) => m && m.content)
+      .slice(-20)
+      .map(trimMsgForBackup);
+    const activeConvObj = state.conversations.find((c) => c.id === state.activeConvId);
+
     try {
       const resp = await apiFetch('/api/chat/stream', {
         method: 'POST',
@@ -819,6 +940,8 @@
         signal: controller.signal,
         body: JSON.stringify({
           conversation_id: state.activeConvId,
+          conversation_title: activeConvObj?.title || '',
+          client_history: priorMessages,
           prompt: promptText,
           attachments: attachmentsToSend,
           mode: state.mode,
@@ -891,6 +1014,8 @@
             if (ev.message) {
               Object.assign(assistantDraft, ev.message);
             }
+            // Refresh memories shortly after turn finishes to pick up async background AI memory
+            setTimeout(() => reloadMemories(), 2400);
           }
         }
       }
@@ -955,6 +1080,13 @@
     const bubbleA = compareRow.querySelector('#cmpCardA .msg-bubble');
     const bubbleB = compareRow.querySelector('#cmpCardB .msg-bubble');
 
+    const priorCmpMsgs = state.messages
+      .slice(0, -1)
+      .filter((m) => m && m.content)
+      .slice(-16)
+      .map(trimMsgForBackup);
+    const activeCmpConv = state.conversations.find((c) => c.id === state.activeConvId);
+
     try {
       const resp = await apiFetch('/api/chat/compare', {
         method: 'POST',
@@ -962,6 +1094,8 @@
         signal: controller.signal,
         body: JSON.stringify({
           conversation_id: state.activeConvId,
+          conversation_title: activeCmpConv?.title || '',
+          client_history: priorCmpMsgs,
           prompt: promptText,
           attachments: atts,
           slot_a: { provider_id: pidA, model_id: midA },
@@ -1248,7 +1382,11 @@
         <button type="button" class="icon-btn mem-del-btn" title="মুছুন" aria-label="Delete memory">🗑</button>
       `;
       item.querySelector('.mem-del-btn').addEventListener('click', async () => {
-        await apiFetch(`/api/memories/${m.id}`, { method: 'DELETE' });
+        if (m.id) state.deletedMemKeys.add(m.id);
+        if (m.content) state.deletedMemKeys.add(String(m.content).trim().toLowerCase());
+        state.memories = state.memories.filter((x) => x.id !== m.id);
+        saveLocalBackup();
+        await apiFetch(`/api/memories/${m.id}`, { method: 'DELETE' }).catch(() => {});
         await reloadMemories();
         toast('মেমোরি মুছে ফেলা হয়েছে।', 'info');
       });
@@ -1260,7 +1398,9 @@
     try {
       const resp = await apiFetch('/api/memories');
       if (resp.ok) {
-        state.memories = await resp.json();
+        const serverMems = await resp.json();
+        const backup = readLocalBackup();
+        state.memories = mergeMemories(serverMems, backup?.memories || state.memories);
         renderMemoryTab();
         saveLocalBackup();
       }
@@ -1306,40 +1446,33 @@
       state.memories = data.memories || [];
       state.network = data.network || { port: 8000, lan_ips: [] };
 
-      // Check local browser backup & seamlessly restore if server restarted (ephemeral disk)
       const backup = readLocalBackup();
       if (backup) {
+        if (Array.isArray(backup.deletedConvIds)) {
+          backup.deletedConvIds.forEach((id) => state.deletedConvIds.add(id));
+        }
+        if (Array.isArray(backup.deletedMemKeys)) {
+          backup.deletedMemKeys.forEach((k) => state.deletedMemKeys.add(k));
+        }
         if (backup.messagesByConv && typeof backup.messagesByConv === 'object') {
           state.messagesCache = { ...backup.messagesByConv };
         }
-        const serverConvIds = new Set(state.conversations.map((c) => c.id));
-        const serverMemSet = new Set(state.memories.map((m) => String(m.content || '').toLowerCase()));
-        const missingConvs = (backup.conversations || []).filter((c) => c?.id && !serverConvIds.has(c.id));
-        const missingMems = (backup.memories || []).filter(
+        state.conversations = mergeConversations(state.conversations, backup.conversations || []);
+        state.memories = mergeMemories(state.memories, backup.memories || []);
+
+        const serverConvIds = new Set((data.conversations || []).map((c) => c.id));
+        const serverMemSet = new Set((data.memories || []).map((m) => String(m.content || '').toLowerCase()));
+        const missingConvs = state.conversations.filter((c) => c?.id && !serverConvIds.has(c.id));
+        const missingMems = state.memories.filter(
           (m) => m?.content && !serverMemSet.has(String(m.content).toLowerCase())
         );
 
         if (missingConvs.length > 0 || missingMems.length > 0) {
-          try {
-            const syncResp = await apiFetch('/api/sync/restore', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                conversations: missingConvs,
-                messages_by_conv: backup.messagesByConv || {},
-                memories: missingMems,
-              }),
-            });
-            if (syncResp.ok) {
-              const synced = await syncResp.json();
-              state.conversations = synced.conversations || state.conversations;
-              state.memories = synced.memories || state.memories;
-              const rCount = (synced.restored?.conversations || 0) + (synced.restored?.memories || 0);
-              if (rCount > 0) {
-                toast(`ব্যাকগ্রাউন্ড মেমোরি থেকে ${synced.restored.conversations}টি চ্যাট ও ${synced.restored.memories}টি মেমোরি পুনরুদ্ধার হয়েছে।`, 'success');
-              }
-            }
-          } catch {}
+          const synced = await syncLocalBackupToServer();
+          if (synced) {
+            state.conversations = mergeConversations(synced.conversations || [], state.conversations);
+            state.memories = mergeMemories(synced.memories || [], state.memories);
+          }
         }
 
         // Restore user's chosen mode, auto command, model, and theme
@@ -1523,6 +1656,7 @@
         e.preventDefault();
         const val = els.memoryAddInput.value.trim();
         if (!val) return;
+        state.deletedMemKeys.delete(val.toLowerCase());
         const resp = await apiFetch('/api/memories', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -1540,8 +1674,14 @@
       els.clearMemoriesBtn.addEventListener('click', async () => {
         if (!state.memories.length) return;
         if (!window.confirm('সব ব্যাকগ্রাউন্ড মেমোরি মুছে ফেলতে চান?')) return;
-        await apiFetch('/api/memories', { method: 'DELETE' });
-        await reloadMemories();
+        for (const m of state.memories) {
+          if (m.id) state.deletedMemKeys.add(m.id);
+          if (m.content) state.deletedMemKeys.add(String(m.content).trim().toLowerCase());
+        }
+        state.memories = [];
+        saveLocalBackup();
+        await apiFetch('/api/memories', { method: 'DELETE' }).catch(() => {});
+        renderMemoryTab();
         toast('সব মেমোরি মুছে ফেলা হয়েছে।', 'info');
       });
     }

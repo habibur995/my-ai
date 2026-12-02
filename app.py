@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import json
+import uuid
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket
@@ -13,12 +15,18 @@ from pydantic import BaseModel, Field
 
 from backend.config import DEFAULT_PORT, FRONTEND_DIR, get_lan_ips
 from backend.db import Database, db as default_db
-from backend.memory import build_system_instruction, extract_memories_fast
+from backend.memory import (
+    build_system_instruction,
+    extract_memories_background,
+    extract_memories_fast,
+)
 from backend.providers import gemini_provider, openai_compat
 from backend.providers.base import ProviderError
 from backend.providers.catalog import PROVIDER_MAP
 from backend.router import RateLimitTracker, rate_tracker as default_tracker, stream_chat_with_routing
 from backend.voice import handle_voice_websocket, synthesize_edge_tts
+
+SERVER_BOOT_ID = uuid.uuid4().hex[:12]
 
 
 class ProviderUpdateBody(BaseModel):
@@ -39,6 +47,8 @@ class ConversationUpdateBody(BaseModel):
 
 class ChatStreamBody(BaseModel):
     conversation_id: str = ""
+    conversation_title: str = ""
+    client_history: list[dict[str, Any]] = Field(default_factory=list)
     prompt: str = ""
     attachments: list[dict[str, Any]] = Field(default_factory=list)
     mode: str = "auto"
@@ -50,6 +60,8 @@ class ChatStreamBody(BaseModel):
 
 class CompareChatBody(BaseModel):
     conversation_id: str = ""
+    conversation_title: str = ""
+    client_history: list[dict[str, Any]] = Field(default_factory=list)
     prompt: str = ""
     attachments: list[dict[str, Any]] = Field(default_factory=list)
     slot_a: dict[str, str]
@@ -87,8 +99,46 @@ def create_app(
 ) -> FastAPI:
     db = db_inst or default_db
     tracker = tracker_inst or default_tracker
+    is_default_runtime = db_inst is None
 
-    app = FastAPI(title="FreeAI Hub", version="1.0.0")
+    async def _refresh_seeded_providers() -> None:
+        """Refresh live model catalogs in the background for env-seeded providers."""
+        for pid, spec in PROVIDER_MAP.items():
+            if not spec.requires_key:
+                continue
+            secret = db.get_provider_secret(pid)
+            if not secret or not secret.get("enabled") or not secret.get("api_key"):
+                continue
+            try:
+                if spec.adapter == "gemini":
+                    ok, msg, models = await gemini_provider.test_and_discover(secret["api_key"])
+                else:
+                    ok, msg, models = await openai_compat.test_and_discover(
+                        pid, secret["api_key"], secret["base_url"] or spec.default_base_url
+                    )
+                if ok and models:
+                    db.save_provider(pid, models=models, status="ok", status_message=msg, tested=True)
+            except Exception:
+                pass
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        bg_task = None
+        if is_default_runtime:
+            bg_task = asyncio.create_task(_refresh_seeded_providers())
+        try:
+            yield
+        finally:
+            if bg_task and not bg_task.done():
+                bg_task.cancel()
+
+    app = FastAPI(title="FreeAI Hub", version="1.2.0", lifespan=lifespan)
+
+    @app.middleware("http")
+    async def attach_boot_id_header(request: Request, call_next):
+        response = await call_next(request)
+        response.headers["X-Server-Boot-Id"] = SERVER_BOOT_ID
+        return response
 
     def require_pin(request: Request) -> None:
         if not db.is_pin_enabled():
@@ -123,7 +173,7 @@ def create_app(
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
-        return {"ok": True}
+        return {"ok": True, "boot_id": SERVER_BOOT_ID}
 
     @app.head("/api/health", include_in_schema=False)
     async def health_head() -> Response:
@@ -143,6 +193,7 @@ def create_app(
     @app.get("/api/bootstrap", dependencies=[Depends(require_pin)])
     async def bootstrap() -> dict[str, Any]:
         return {
+            "boot_id": SERVER_BOOT_ID,
             "settings": db.get_settings_public(),
             "providers": db.list_providers_public(),
             "conversations": db.list_conversations(),
@@ -277,7 +328,10 @@ def create_app(
 
     @app.patch("/api/settings", dependencies=[Depends(require_pin)])
     async def patch_settings(request: Request) -> dict[str, Any]:
-        updates = await request.json()
+        try:
+            updates = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON body: {exc}") from exc
         if not isinstance(updates, dict):
             raise HTTPException(status_code=400, detail="Invalid JSON object")
         return db.update_settings(updates)
@@ -321,21 +375,32 @@ def create_app(
     async def tts_endpoint(body: TtsRequestBody) -> Response:
         if not body.text.strip():
             raise HTTPException(status_code=400, detail="Text is required")
-        mp3_bytes, _ = await synthesize_edge_tts(
-            body.text,
-            language=body.language,
-            gender=body.gender,
-        )
+        try:
+            mp3_bytes, _ = await synthesize_edge_tts(
+                body.text,
+                language=body.language,
+                gender=body.gender,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"TTS synthesis unavailable: {exc}") from exc
         return Response(content=mp3_bytes, media_type="audio/mpeg")
 
     @app.post("/api/chat/stream", dependencies=[Depends(require_pin)])
     async def chat_stream(body: ChatStreamBody) -> StreamingResponse:
         conv_id = body.conversation_id.strip()
-        conv = db.get_conversation(conv_id) if conv_id else None
-        if not conv:
-            initial_title = (body.prompt or "Image / File Chat").strip().replace("\n", " ")[:48] or "New Chat"
-            conv = db.create_conversation(title=initial_title)
-            conv_id = conv["id"]
+        fallback_title = (
+            body.conversation_title.strip()
+            or (body.prompt or "Image / File Chat").strip().replace("\n", " ")[:48]
+            or "New Chat"
+        )
+        conv = db.ensure_conversation(conv_id, title=fallback_title)
+        conv_id = conv["id"]
+
+        if body.client_history and not db.list_messages(conv_id):
+            db.restore_backup(
+                conversations=[conv],
+                messages_by_conv={conv_id: body.client_history},
+            )
 
         if body.regenerate:
             db.delete_last_assistant_message(conv_id)
@@ -378,6 +443,7 @@ def create_app(
         system_prompt = build_system_instruction(
             settings.get("system_prompt", ""),
             db.list_memories(),
+            recent_chats=db.get_recent_cross_chat_digest(exclude_conv_id=conv_id),
             memory_enabled=memory_enabled,
         )
         connected_items = db.get_connected_models()
@@ -416,6 +482,15 @@ def create_app(
                             model_id=meta_info.get("model_id", ""),
                             route_reason=meta_info.get("route_reason", ""),
                         )
+                        if memory_enabled and not body.regenerate and body.prompt.strip() and not saved_memories:
+                            asyncio.create_task(
+                                extract_memories_background(
+                                    db,
+                                    connected_items,
+                                    body.prompt,
+                                    full_text,
+                                )
+                            )
                         yield _sse(
                             {
                                 "type": "done",
@@ -443,11 +518,19 @@ def create_app(
             raise HTTPException(status_code=400, detail="Prompt or attachment is required")
 
         conv_id = body.conversation_id.strip()
-        conv = db.get_conversation(conv_id) if conv_id else None
-        if not conv:
-            title = (body.prompt or "Compare Chat").strip().replace("\n", " ")[:48] or "Compare Chat"
-            conv = db.create_conversation(title=title)
-            conv_id = conv["id"]
+        cmp_title = (
+            body.conversation_title.strip()
+            or (body.prompt or "Compare Chat").strip().replace("\n", " ")[:48]
+            or "Compare Chat"
+        )
+        conv = db.ensure_conversation(conv_id, title=cmp_title)
+        conv_id = conv["id"]
+
+        if body.client_history and not db.list_messages(conv_id):
+            db.restore_backup(
+                conversations=[conv],
+                messages_by_conv={conv_id: body.client_history},
+            )
 
         existing_msgs = db.list_messages(conv_id)
         if not existing_msgs and conv["title"] == "New Chat":
@@ -474,6 +557,7 @@ def create_app(
         system_prompt = build_system_instruction(
             settings.get("system_prompt", ""),
             db.list_memories(),
+            recent_chats=db.get_recent_cross_chat_digest(exclude_conv_id=conv_id),
             memory_enabled=memory_enabled,
         )
         connected_items = db.get_connected_models()

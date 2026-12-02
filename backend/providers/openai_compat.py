@@ -55,9 +55,9 @@ def _estimate_ranks(provider_id: str, model_id: str, context_k: int) -> tuple[in
     coding = 72
     speed = 78
 
-    if any(k in lower for k in ("coder", "codestral", "deepseek-r1", "deepseek-v3", "qwen3", "qwen2.5-72b", "gpt-oss-120b")):
-        coding = 88
-    elif any(k in lower for k in ("70b", "72b", "command-a", "nemotron-70b")):
+    if any(k in lower for k in ("coder", "codestral", "deepseek-r1", "deepseek-v3", "qwen3", "qwen2.5-72b", "gpt-oss-120b", "command-a-plus")):
+        coding = 89
+    elif any(k in lower for k in ("70b", "72b", "command-a", "nemotron-70b", "gpt-oss-20b")):
         coding = 84
     elif any(k in lower for k in ("8b", "7b", "3b", "mini", "instant", "lite")):
         coding = 66
@@ -90,8 +90,8 @@ def _classify_http_error(provider_id: str, status_code: int, body: str) -> Provi
     snippet = body[:240].strip()
     if status_code in (401, 403):
         return ProviderAuthError(f"{provider_id} rejected the API key ({status_code}): {snippet}")
-    if status_code in (429, 402):
-        return RateLimitError(f"{provider_id} rate/free-quota limit reached ({status_code}): {snippet}")
+    if status_code in (429, 402, 503, 529):
+        return RateLimitError(f"{provider_id} rate/busy limit reached ({status_code}): {snippet}")
     return ProviderError(f"{provider_id} HTTP {status_code}: {snippet}")
 
 
@@ -158,7 +158,20 @@ async def test_and_discover(
             continue
         if provider_id == "openrouter" and not is_openrouter_free(mid, obj):
             continue
-        if any(k in lower for k in ("embed", "rerank", "moderation", "tts", "whisper", "transcribe", "speech")):
+        if any(
+            k in lower
+            for k in (
+                "embed",
+                "rerank",
+                "moderation",
+                "tts",
+                "whisper",
+                "transcribe",
+                "speech",
+                "parse-",
+                "-translate-",
+            )
+        ):
             continue
 
         seen.add(mid)
